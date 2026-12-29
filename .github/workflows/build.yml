@@ -1,0 +1,94 @@
+name: Build Drive Assistant
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  # Telegram's official library, built from its own source. Slow the first time, then taken from the cache.
+  tdlib:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/cache@v4
+        id: cache
+        with:
+          path: tdlib.zip
+          key: tdlib-android-v1
+      - name: Build TDLib
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/tdlib/td.git
+          cd td/example/android
+          DOCKER_BUILDKIT=1 docker build --output tdlib .
+          cp "$(find tdlib -name tdlib.zip | head -n 1)" "$GITHUB_WORKSPACE/tdlib.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tdlib
+          path: tdlib.zip
+
+  apk:
+    needs: tdlib
+    runs-on: ubuntu-latest
+    env:
+      API_ID: ${{ secrets.API_ID }}
+      API_HASH: ${{ secrets.API_HASH }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check secrets
+        run: |
+          for n in API_ID API_HASH KEYSTORE_PASSWORD KEYSTORE_BASE64; do
+            if [ -z "${!n}" ]; then echo "ERROR: GitHub secret $n is missing"; exit 1; fi
+          done
+
+      - name: Unzip project
+        run: |
+          unzip -q -o DriveAssistant.zip -d project
+          echo "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > project/DriveAssistant/release.keystore
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tdlib
+
+      - name: Add TDLib to the project
+        run: |
+          unzip -q tdlib.zip -d tdlib_out
+          MAIN=project/DriveAssistant/app/src/main
+          for abi in arm64-v8a armeabi-v7a; do
+            mkdir -p $MAIN/jniLibs/$abi
+            cp "$(find tdlib_out -name libtdjni.so -path "*/$abi/*" | head -n 1)" $MAIN/jniLibs/$abi/
+          done
+          mkdir -p $MAIN/java/org/drinkless/tdlib
+          cp $(find tdlib_out -name '*.java' -path '*org/drinkless/tdlib/*') $MAIN/java/org/drinkless/tdlib/
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build APK
+        working-directory: project/DriveAssistant
+        run: |
+          gradle assembleRelease --stacktrace
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/DriveAssistant.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveAssistant-apk
+          path: DriveAssistant.apk
+
+      - name: Publish download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" DriveAssistant.apk --title "Drive Assistant ${{ github.run_number }}" --notes "Android app"
