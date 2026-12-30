@@ -86,6 +86,19 @@ async function link(env, user, chat) {
 }
 const HELP = 'Welcome to My Drive!\n\n1. Create a private channel.\n2. In the channel, open Administrators and add this bot as admin (allow Post and Delete messages).\n3. When you get the "linked" message, press the My Drive button.\n\nBig files (up to 2 GB) sent to this chat are saved too.\n\nPlease note: your files stay in your channel, but the person who runs this bot could technically access them.';
 
+/* ---------- Drive Assistant APK: the owner sends it to the bot once, the bot passes it on ---------- */
+const APK_NAME = /^DriveAssistant.*\.apk$/i;
+const APK_NOTE = '📱 Drive Assistant (Android only)\n\n1. Tap the file above to download it.\n2. Open it and tap Install. If your phone asks, allow installing from Telegram.\n\nIt plays your videos and music. iPhone and computer users do not need it.';
+const settings = env => q(env, 'CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)').run();
+// the owner is whoever started this bot first
+const isOwner = async (env, user) => (await q(env, 'SELECT id FROM users ORDER BY created LIMIT 1').first())?.id === user;
+async function sendApk(env, chat_id) {
+  await settings(env);
+  const row = await q(env, "SELECT v FROM settings WHERE k='apk'").first();
+  if (row) await tg(env, 'sendDocument', { chat_id, document: row.v, caption: APK_NOTE }).catch(e => console.error(e.message));
+  return !!row;
+}
+
 async function onUpdate(env, up) {
   if (up.my_chat_member) {
     const { chat, from, new_chat_member: n } = up.my_chat_member;
@@ -104,6 +117,17 @@ async function onUpdate(env, up) {
   if (!m || m.chat.type !== 'private') return;
   const user = m.from.id, u = await ensureUser(env, user);
   if (!u.channel_id && m.forward_origin?.type === 'channel') return link(env, user, m.forward_origin.chat);
+  const [cmd, arg] = String(m.text || '').split(' ');
+  if (cmd === '/start') {
+    if (arg !== 'apk') await say(env, user, HELP);
+    if (!await sendApk(env, user) && arg === 'apk') await say(env, user, 'The app file is not ready yet. Please try again later.');
+    return;
+  }
+  if (m.document && APK_NAME.test(m.document.file_name || '') && await isOwner(env, user)) {
+    await settings(env);
+    await q(env, "INSERT OR REPLACE INTO settings (k,v) VALUES ('apk',?)", m.document.file_id).run();
+    return say(env, user, '✅ App file saved. Everyone who presses Start will now get this file.');
+  }
   const f = extract(m);
   if (!f) return say(env, user, HELP);
   if (!u.channel_id) return say(env, user, 'Link your channel first.\n\n' + HELP);
