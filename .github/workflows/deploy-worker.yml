@@ -1,0 +1,29 @@
+name: Deploy Worker
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ worker.js, .github/workflows/deploy-worker.yml ]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send worker.js to Cloudflare
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          API=https://api.cloudflare.com/client/v4
+          ACC=$(curl -s -H "Authorization: Bearer $TOKEN" $API/accounts | jq -r '.result[0].id // empty')
+          if [ -z "$ACC" ]; then echo "Token problem: check the CLOUDFLARE_API_TOKEN secret"; exit 1; fi
+          echo "::add-mask::$ACC"
+          RES=$(curl -s -X PUT "$API/accounts/$ACC/workers/scripts/mydrive-api/content" \
+            -H "Authorization: Bearer $TOKEN" \
+            -F 'metadata={"main_module":"worker.js"};type=application/json' \
+            -F 'worker.js=@worker.js;type=application/javascript+module')
+          echo "$RES" | jq '{success, errors}'
+          echo "$RES" | jq -e .success > /dev/null
+          sleep 15
+          curl -s https://mydrive-api.syedfahimelementary00.workers.dev/setup
