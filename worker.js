@@ -245,13 +245,19 @@ async function player(env, req, url) {
     items = items.slice(Math.max(0, at - 100), at + 100);
     return json({ items: items.map(x => {
       const [chat, msg] = String(x.msg_id).split(':');
-      return { id: x.id, name: x.name, cat: me, chat: Number(chat), msg: Number(msg), thumb: !!x.thumb_id };
+      return { id: x.id, name: x.name, cat: me, chat: Number(chat), msg: Number(msg), thumb: !!x.thumb_id, dur: x.dur || 0 };
     }) });
+  }
+  if (path === 'pic') {
+    if (!f.thumb_id) fail(404, 'No picture');
+    if (f.thumb_id.startsWith('data:')) return new Response(Uint8Array.from(atob(f.thumb_id.split(',')[1]), c => c.charCodeAt(0)), { headers: { ...CORS, 'Content-Type': 'image/jpeg' } });
+    return Response.redirect(await fileUrl(env, url.origin, f.id, 1, Math.floor(Date.now() / 1000) + 3600), 302);
   }
   if (req.method !== 'POST') fail(405, 'POST only');
   if (path === 'thumb') {
     if (!/^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/.test(b.data) || b.data.length > 90000) fail(400, 'Bad thumbnail');
-    await q(env, 'UPDATE files SET thumb_id=? WHERE id=?', b.data, f.id).run();
+    // a picture already saved (chosen by the user, or made earlier) stays
+    if (!f.thumb_id?.startsWith('data:')) await q(env, 'UPDATE files SET thumb_id=? WHERE id=?', b.data, f.id).run();
   } else if (path === 'gone') {
     await q(env, 'DELETE FROM files WHERE id=?', f.id).run(); // the message is already gone from the channel
   } else fail(404, 'Not found');
