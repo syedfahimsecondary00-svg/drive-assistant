@@ -91,7 +91,8 @@ const APK_NAME = /^DriveAssistant.*\.apk$/i;
 const APK_NOTE = '📱 Drive Assistant (Android only)\n\n1. Tap the file above to download it.\n2. Open it and tap Install. If your phone asks, allow installing from Telegram.\n\nIt plays your videos and music. iPhone and computer users do not need it.';
 const settings = env => q(env, 'CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)').run();
 // the owner is whoever started this bot first
-const isOwner = async (env, user) => (await q(env, 'SELECT id FROM users ORDER BY created LIMIT 1').first())?.id === user;
+const ownerId = async env => (await q(env, 'SELECT id FROM users ORDER BY created LIMIT 1').first())?.id;
+const isOwner = async (env, user) => await ownerId(env) === user;
 async function sendApk(env, chat_id) {
   await settings(env);
   const row = await q(env, "SELECT v FROM settings WHERE k='apk'").first();
@@ -99,23 +100,116 @@ async function sendApk(env, chat_id) {
   return !!row;
 }
 
+/* ---------- who may use the bot: the owner allows or blocks people ---------- */
+const accessTable = env => q(env, 'CREATE TABLE IF NOT EXISTS access (id INTEGER PRIMARY KEY, name TEXT, status TEXT NOT NULL, created INTEGER)').run();
+const nameOf = w => clean([w?.first_name, w?.last_name].filter(Boolean).join(' ') + (w?.username ? ` @${w.username}` : ''), 50);
+const ICON = { ok: '✅', pending: '⏳', blocked: '⛔' };
+const LABEL = { ok: 'Allowed', pending: 'Waiting', blocked: 'Blocked' };
+const DENIED = { pending: '⏳ Your request was sent to the owner. You can use My Drive after approval.', blocked: '⛔ You do not have access to this bot.' };
+const btn = (text, callback_data) => ({ text, callback_data });
+
+/* 'ok', 'pending' or 'blocked'. A new person becomes 'pending' and the owner is asked. */
+async function access(env, user, who) {
+  const owner = await ownerId(env);
+  if (!owner || owner === user) return 'ok';
+  await accessTable(env);
+  const row = await q(env, 'SELECT status,name FROM access WHERE id=?', user).first();
+  if (row) {
+    if (!row.name && who) await q(env, 'UPDATE access SET name=? WHERE id=?', nameOf(who), user).run();
+    return row.status;
+  }
+  // people who were already using the bot keep their access
+  const status = await q(env, 'SELECT id FROM users WHERE id=?', user).first() ? 'ok' : 'pending';
+  const done = await q(env, 'INSERT OR IGNORE INTO access (id,name,status,created) VALUES (?,?,?,?)', user, nameOf(who) || null, status, Date.now()).run();
+  if (status === 'pending' && (done.meta?.changes ?? done.changes))
+    await tg(env, 'sendMessage', { chat_id: owner, text: `🔔 New user request\n${nameOf(who) || 'No name'}\nID: ${user}`, reply_markup: { inline_keyboard: [[btn('✅ Allow', `req:${user}:ok`), btn('⛔ Block', `req:${user}:blocked`)]] } }).catch(e => console.error(e.message));
+  return status;
+}
+
+const PAGE = 8;
+async function userList(env, owner, page) {
+  await accessTable(env);
+  await q(env, "INSERT OR IGNORE INTO access (id,name,status,created) SELECT id,NULL,'ok',created FROM users").run();
+  const all = (await q(env, "SELECT * FROM access WHERE id<>? ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'ok' THEN 1 ELSE 2 END, created", owner).all()).results;
+  const count = s => all.filter(u => u.status === s).length;
+  page = Math.max(0, Math.min(page, Math.ceil(all.length / PAGE) - 1));
+  const shown = all.slice(page * PAGE, (page + 1) * PAGE);
+  for (const u of shown) if (!u.name) {
+    u.name = nameOf(await tg(env, 'getChat', { chat_id: u.id }).catch(() => null));
+    if (u.name) await q(env, 'UPDATE access SET name=? WHERE id=?', u.name, u.id).run();
+  }
+  const keys = shown.map(u => [btn(`${ICON[u.status]} ${u.name || u.id}`, `user:${u.id}:${page}`)]);
+  const nav = [];
+  if (page > 0) nav.push(btn('◀ Previous', `page:${page - 1}`));
+  if ((page + 1) * PAGE < all.length) nav.push(btn('Next ▶', `page:${page + 1}`));
+  if (nav.length) keys.push(nav);
+  const text = all.length
+    ? `👥 Users (without you): ${all.length}\n✅ Allowed ${count('ok')}  ·  ⏳ Waiting ${count('pending')}  ·  ⛔ Blocked ${count('blocked')}\n\nTap a name to allow or block.`
+    : '👥 No other users yet.';
+  return { text, reply_markup: { inline_keyboard: keys } };
+}
+
+async function userCard(env, id, page) {
+  const u = await q(env, 'SELECT * FROM access WHERE id=?', id).first();
+  const files = (await q(env, 'SELECT COUNT(*) AS n FROM files WHERE user_id=?', id).first()).n;
+  const act = [];
+  if (u.status !== 'ok') act.push(btn('✅ Allow', `set:${id}:ok:${page}`));
+  if (u.status !== 'blocked') act.push(btn('⛔ Block', `set:${id}:blocked:${page}`));
+  return { text: `${u.name || 'No name'}\nID: ${id}\nStatus: ${ICON[u.status]} ${LABEL[u.status]}\nFiles: ${files}\nSince: ${new Date(u.created).toISOString().slice(0, 10)}`, reply_markup: { inline_keyboard: [act, [btn('« Back', `page:${page}`)]] } };
+}
+
+async function setAccess(env, id, status) {
+  await accessTable(env);
+  const before = await q(env, 'SELECT status FROM access WHERE id=?', id).first();
+  if (!before) return false;
+  if (before.status === status) return true;
+  await q(env, 'UPDATE access SET status=? WHERE id=?', status, id).run();
+  if (status === 'ok') { await say(env, id, '✅ You can use My Drive now.\n\n' + HELP); await sendApk(env, id); }
+  else await say(env, id, DENIED[status]);
+  return true;
+}
+
+async function onButton(env, c) {
+  const done = text => tg(env, 'answerCallbackQuery', { callback_query_id: c.id, ...(text && { text }) }).catch(() => {});
+  const owner = await ownerId(env);
+  if (c.from.id !== owner || !c.message) return done('Only the owner can do this.');
+  const [kind, a, b, d] = String(c.data).split(':');
+  const show = view => tg(env, 'editMessageText', { chat_id: c.message.chat.id, message_id: c.message.message_id, ...view }).catch(e => console.error(e.message));
+  if (kind === 'page') await show(await userList(env, owner, Number(a)));
+  else if (kind === 'user') await show(await userCard(env, Number(a), Number(b)));
+  else if (kind === 'set' || kind === 'req') {
+    if (Number(a) === owner || !(b in ICON) || !await setAccess(env, Number(a), b)) return done('Not found');
+    if (kind === 'set') await show(await userCard(env, Number(a), Number(d)));
+    else await show({ text: `${c.message.text}\n\n${ICON[b]} ${LABEL[b]}` });
+    return done(LABEL[b]);
+  }
+  return done();
+}
+
 async function onUpdate(env, up) {
+  if (up.callback_query) return onButton(env, up.callback_query);
   if (up.my_chat_member) {
     const { chat, from, new_chat_member: n } = up.my_chat_member;
     if (chat.type !== 'channel') return;
-    if (n.status === 'administrator') return link(env, from.id, chat);
+    if (n.status === 'administrator') {
+      const s = await access(env, from.id, from);
+      return s === 'ok' ? link(env, from.id, chat) : say(env, from.id, DENIED[s]);
+    }
     return q(env, 'UPDATE users SET channel_id=NULL WHERE channel_id=?', chat.id).run();
   }
   if (up.channel_post) {
     const m = up.channel_post, f = extract(m);
     if (!f) return;
     const u = await q(env, 'SELECT id FROM users WHERE channel_id=?', m.chat.id).first();
-    if (u) await addRow(env, `c${m.chat.id}_${m.message_id}`, u.id, await inboxFolder(env, u.id, catOf(f.ext, f.mime)), f, m.chat.id, m.message_id);
+    if (u && await access(env, u.id) === 'ok') await addRow(env, `c${m.chat.id}_${m.message_id}`, u.id, await inboxFolder(env, u.id, catOf(f.ext, f.mime)), f, m.chat.id, m.message_id);
     return;
   }
   const m = up.message;
   if (!m || m.chat.type !== 'private') return;
+  const state = await access(env, m.from.id, m.from);
+  if (state !== 'ok') return say(env, m.from.id, DENIED[state]);
   const user = m.from.id, u = await ensureUser(env, user);
+  if (String(m.text || '').startsWith('/users') && await isOwner(env, user)) return tg(env, 'sendMessage', { chat_id: user, ...await userList(env, user, 0) });
   if (!u.channel_id && m.forward_origin?.type === 'channel') return link(env, user, m.forward_origin.chat);
   const [cmd, arg] = String(m.text || '').split(' ');
   if (cmd === '/start') {
@@ -151,7 +245,7 @@ async function auth(env, req) {
   const check = [...p].map(([k, v]) => `${k}=${v}`).sort().join('\n');
   if (hex(await hmac(await hmac('WebAppData', env.BOT_TOKEN), check)) !== hash) fail(401, 'Bad signature');
   if (Date.now() / 1000 - Number(p.get('auth_date')) > 86400) fail(401, 'Session expired, reopen the app');
-  return JSON.parse(p.get('user')).id;
+  return JSON.parse(p.get('user'));
 }
 const sign = async (env, s) => hex(await hmac('file:' + env.BOT_TOKEN, s)).slice(0, 40);
 async function fileUrl(env, origin, id, thumb, exp) {
@@ -200,7 +294,10 @@ async function upload(env, req, url, user, u) {
 }
 
 async function api(env, req, url) {
-  const user = await auth(env, req), u = await ensureUser(env, user), path = url.pathname.slice(5);
+  const who = await auth(env, req), user = who.id, path = url.pathname.slice(5);
+  const state = await access(env, user, who);
+  if (state !== 'ok') fail(403, DENIED[state]);
+  const u = await ensureUser(env, user);
   if (path === 'state') {
     const [folders, files] = await Promise.all([
       q(env, 'SELECT id,cat,name FROM folders WHERE user_id=?', user).all(),
@@ -257,6 +354,7 @@ async function player(env, req, url) {
   const b = req.method === 'POST' ? await req.json().catch(() => fail(400, 'Bad request')) : Object.fromEntries(url.searchParams);
   const [user, exp, sig] = String(b.k || '').split('.');
   if (!sig || Number(exp) < Date.now() / 1000 || sig !== await sign(env, `player.${user}.${exp}`)) fail(401, 'Link expired');
+  if (await access(env, Number(user)) !== 'ok') fail(403, 'No access');
   const f = await ownFile(env, Number(user), b.id);
   if (path === 'list') {
     // a song brings every song along (the music list); a video brings its folder
@@ -293,6 +391,7 @@ async function serve(env, req, url) {
   const id = url.pathname.slice(3), e = url.searchParams.get('e'), t = url.searchParams.get('t');
   if (Number(e) < Date.now() / 1000 || url.searchParams.get('s') !== await sign(env, `${id}.${t}.${e}`)) fail(403, 'Link expired');
   const f = await q(env, 'SELECT * FROM files WHERE id=?', id).first() || fail(404, 'File not found');
+  if (await access(env, f.user_id) !== 'ok') fail(403, 'No access');
   const fileId = t === '1' ? f.thumb_id : f.file_id.slice(f.file_id.indexOf(':') + 1);
   const info = await tg(env, 'getFile', { file_id: fileId });
   const range = req.headers.get('Range');
@@ -319,7 +418,7 @@ export default {
       if (p === '/setup') {
         if (!env.BOT_TOKEN || !env.DB) return new Response('BOT_TOKEN or DB is not set', { status: 500 });
         await q(env, 'SELECT 1 FROM users LIMIT 1').first();
-        await tg(env, 'setWebhook', { url: url.origin + '/tg', secret_token: secret, allowed_updates: ['message', 'channel_post', 'my_chat_member'] });
+        await tg(env, 'setWebhook', { url: url.origin + '/tg', secret_token: secret, allowed_updates: ['message', 'channel_post', 'my_chat_member', 'callback_query'] });
         const me = await tg(env, 'getMe', {});
         return new Response(`✅ All good. @${me.username} is connected.`, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
       }
