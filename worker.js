@@ -88,7 +88,7 @@ const HELP = 'Welcome to My Drive!\n\n1. Create a private channel.\n2. In the ch
 
 /* ---------- Drive Assistant APK: the owner sends it to the bot once, the bot passes it on ---------- */
 const APK_NAME = /^DriveAssistant.*\.apk$/i;
-const APK_NOTE = '📱 Drive Assistant (Android only)\n\n1. Tap the file above to download it.\n2. Open it and tap Install. If your phone asks, allow installing from Telegram.\n\nIt plays your videos and music. iPhone and computer users do not need it.';
+const APK_NOTE = '📱 Drive Assistant (Android only)\n\n1. Tap the file above to download it.\n2. Open it and tap Install. If your phone asks, allow installing from Telegram.\n\nYour whole drive on your phone, also offline. iPhone and computer users do not need it.';
 const settings = env => q(env, 'CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT)').run();
 // the owner is whoever started this bot first
 const ownerId = async env => (await q(env, 'SELECT id FROM users ORDER BY created LIMIT 1').first())?.id;
@@ -169,8 +169,32 @@ async function setAccess(env, id, status) {
   return true;
 }
 
+/* ---------- the Android app signs in by sending the bot a one-time code from the user's own account ---------- */
+const appTables = env => env.DB.batch([
+  q(env, 'CREATE TABLE IF NOT EXISTS app_links (nonce TEXT PRIMARY KEY, user INTEGER NOT NULL, created INTEGER)'),
+  q(env, 'CREATE TABLE IF NOT EXISTS app_ver (user INTEGER PRIMARY KEY, ver INTEGER NOT NULL)')]);
+const appVer = async (env, user) => (await q(env, 'SELECT ver FROM app_ver WHERE user=?', user).first())?.ver || 0;
+async function connectApp(env, user, nonce) {
+  await appTables(env);
+  await q(env, 'DELETE FROM app_links WHERE created<?', Date.now() - 300000).run();
+  await q(env, 'INSERT OR IGNORE INTO app_links (nonce,user,created) VALUES (?,?,?)', nonce, user, Date.now()).run();
+  await tg(env, 'sendMessage', { chat_id: user, text: '📱 Drive Assistant was connected to your drive.\n\nIf you did not just open the app yourself, press the button below.', reply_markup: { inline_keyboard: [[btn('⛔ Not me: disconnect', 'unlink')]] } });
+}
+async function appUser(env, token) {
+  const [user, exp, sig] = token.split('.');
+  await appTables(env);
+  if (!sig || Number(exp) < Date.now() / 1000 || sig !== await sign(env, `app.${user}.${exp}.${await appVer(env, Number(user))}`)) fail(401, 'Sign in again');
+  return { id: Number(user) };
+}
+
 async function onButton(env, c) {
   const done = text => tg(env, 'answerCallbackQuery', { callback_query_id: c.id, ...(text && { text }) }).catch(() => {});
+  if (c.data === 'unlink') {
+    await appTables(env);
+    await q(env, 'INSERT INTO app_ver (user,ver) VALUES (?,1) ON CONFLICT(user) DO UPDATE SET ver=ver+1', c.from.id).run();
+    await q(env, 'DELETE FROM app_links WHERE user=?', c.from.id).run();
+    return done('All app logins of your drive are disconnected.');
+  }
   const owner = await ownerId(env);
   if (c.from.id !== owner || !c.message) return done('Only the owner can do this.');
   const [kind, a, b, d] = String(c.data).split(':');
@@ -212,6 +236,7 @@ async function onUpdate(env, up) {
   if (String(m.text || '').startsWith('/users') && await isOwner(env, user)) return tg(env, 'sendMessage', { chat_id: user, ...await userList(env, user, 0) });
   if (!u.channel_id && m.forward_origin?.type === 'channel') return link(env, user, m.forward_origin.chat);
   const [cmd, arg] = String(m.text || '').split(' ');
+  if (cmd === '/connect' && /^[\w-]{24,64}$/.test(arg || '')) return connectApp(env, user, arg);
   if (cmd === '/start') {
     if (arg !== 'apk') await say(env, user, HELP);
     if (!await sendApk(env, user) && arg === 'apk') await say(env, user, 'The app file is not ready yet. Please try again later.');
@@ -238,7 +263,9 @@ async function onUpdate(env, up) {
 
 /* ---------- mini app auth ---------- */
 async function auth(env, req) {
-  const raw = (req.headers.get('Authorization') || '').replace(/^tma /, '');
+  const header = req.headers.get('Authorization') || '';
+  if (header.startsWith('app ')) return appUser(env, header.slice(4));
+  const raw = header.replace(/^tma /, '');
   const p = new URLSearchParams(raw), hash = p.get('hash');
   if (!hash) fail(401, 'Open the app from Telegram');
   p.delete('hash');
@@ -305,7 +332,7 @@ async function api(env, req, url) {
     const exp = (Math.floor(Date.now() / 86400000) + 2) * 86400; // same link all day, so the phone can reuse it
     const pexp = Math.floor(Date.now() / 1000) + 2592000;
     return json({ ptk: `${user}.${pexp}.${await sign(env, `player.${user}.${pexp}`)}`, linked: !!u.channel_id, folders: folders.results, files: await Promise.all(files.results.map(async f => ({
-      id: f.id, f: f.folder_id, name: f.name, ext: f.ext, type: f.mime, size: f.size, dur: f.dur, created: f.created,
+      id: f.id, f: f.folder_id, msg: String(f.msg_id), name: f.name, ext: f.ext, type: f.mime, size: f.size, dur: f.dur, created: f.created,
       url: f.size <= VIEW_LIMIT ? await fileUrl(env, url.origin, f.id, 0, exp) : '',
       thumb: f.thumb_id?.startsWith('data:') ? f.thumb_id : f.thumb_id ? await fileUrl(env, url.origin, f.id, 1, exp) : '' }))) });
   }
@@ -348,10 +375,18 @@ async function api(env, req, url) {
   return json({ ok: true });
 }
 
-/* ---------- Drive Assistant (the Android player) ---------- */
+/* ---------- Drive Assistant (the Android app) ---------- */
 async function player(env, req, url) {
   const path = url.pathname.slice(3);
   const b = req.method === 'POST' ? await req.json().catch(() => fail(400, 'Bad request')) : Object.fromEntries(url.searchParams);
+  if (path === 'claim' && req.method === 'POST') {
+    await appTables(env);
+    const row = await q(env, 'DELETE FROM app_links WHERE nonce=? AND created>? RETURNING user', String(b.nonce || ''), Date.now() - 300000).first();
+    if (!row) fail(404, 'Waiting');
+    if (await access(env, row.user) !== 'ok') fail(403, 'No access');
+    const until = Math.floor(Date.now() / 1000) + 31536000;
+    return json({ token: `${row.user}.${until}.${await sign(env, `app.${row.user}.${until}.${await appVer(env, row.user)}`)}` });
+  }
   const [user, exp, sig] = String(b.k || '').split('.');
   if (!sig || Number(exp) < Date.now() / 1000 || sig !== await sign(env, `player.${user}.${exp}`)) fail(401, 'Link expired');
   if (await access(env, Number(user)) !== 'ok') fail(403, 'No access');
