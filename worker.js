@@ -187,6 +187,43 @@ async function appUser(env, token) {
   return { id: Number(user) };
 }
 
+/* ---------- Android or iPhone: Android users get the app and a button that opens it ---------- */
+const deviceTable = env => q(env, 'CREATE TABLE IF NOT EXISTS device (user INTEGER PRIMARY KEY, kind TEXT NOT NULL)').run();
+const askDevice = (env, chat_id) => tg(env, 'sendMessage', { chat_id, text: 'Which device do you use?', reply_markup: { inline_keyboard: [[btn('📱 Android', 'dev:android'), btn('🍎 iPhone / Computer', 'dev:ios')]] } });
+async function setDevice(env, user, kind) {
+  await ensureUser(env, user);
+  await deviceTable(env);
+  await q(env, 'INSERT OR REPLACE INTO device (user,kind) VALUES (?,?)', user, kind).run();
+  await settings(env);
+  const origin = (await q(env, "SELECT v FROM settings WHERE k='origin'").first())?.v;
+  const menu_button = kind === 'android' && origin ? { type: 'web_app', text: 'My drive', web_app: { url: origin + '/open' } } : { type: 'default' };
+  await tg(env, 'setChatMenuButton', { chat_id: user, menu_button }).catch(e => console.error(e.message));
+  if (kind === 'ios') return say(env, user, '✅ Press the My Drive button to open your drive.');
+  if (!await sendApk(env, user)) return say(env, user, 'The app file is not ready yet. Please try again later.');
+  await say(env, user, '✅ After installing, the My Drive button below opens the app.');
+}
+
+/* Sends the newest app file to everyone who did not choose iPhone (the owner presses a button for this). */
+async function broadcast(env, owner, offset) {
+  await accessTable(env);
+  await deviceTable(env);
+  const rows = (await q(env, "SELECT u.id FROM users u LEFT JOIN device d ON d.user=u.id LEFT JOIN access a ON a.id=u.id WHERE u.id<>? AND IFNULL(d.kind,'')<>'ios' AND IFNULL(a.status,'ok')='ok' ORDER BY u.id LIMIT 20 OFFSET ?", owner, offset).all()).results;
+  const file = (await q(env, "SELECT v FROM settings WHERE k='apk'").first())?.v;
+  let sent = 0;
+  for (const r of rows)
+    await tg(env, 'sendDocument', { chat_id: r.id, document: file, caption: '🆕 A new version of Drive Assistant.\n\nTap the file, then Install. It updates the app you already have.' }).then(() => sent++, e => console.error(e.message));
+  await tg(env, 'sendMessage', { chat_id: owner, text: `📣 Sent to ${sent} of ${rows.length} users.`, ...(rows.length === 20 && { reply_markup: { inline_keyboard: [[btn('Send to the next 20', `cast:${offset + 20}`)]] } }) });
+}
+
+/* The My drive button of Android users: hands over to the app. */
+const OPEN_PAGE = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Drive Assistant</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;gap:18px;align-items:center;justify-content:center;background:#06080f;color:#fff;font-family:system-ui,sans-serif;padding:24px;box-sizing:border-box}button{background:#2b72e8;color:#fff;border:0;border-radius:30px;padding:15px 28px;font:700 16px system-ui}a{color:#9ab}</style>
+<button id="go">Open Drive Assistant</button><a id="get" href="#">Not installed? Get the app</a>
+<script>const T=window.Telegram&&Telegram.WebApp;T&&T.ready();
+const open_=()=>{T.openLink('https://fahimsdrive.vercel.app/play/');setTimeout(()=>T.close(),600)};
+go.onclick=open_;get.onclick=e=>{e.preventDefault();T.openTelegramLink('https://t.me/PublisheableDrivebot?start=apk');T.close()};</script></html>`;
+
 async function onButton(env, c) {
   const done = text => tg(env, 'answerCallbackQuery', { callback_query_id: c.id, ...(text && { text }) }).catch(() => {});
   if (c.data === 'unlink') {
@@ -195,8 +232,18 @@ async function onButton(env, c) {
     await q(env, 'DELETE FROM app_links WHERE user=?', c.from.id).run();
     return done('All app logins of your drive are disconnected.');
   }
+  if (c.data === 'dev:android' || c.data === 'dev:ios') {
+    if (await access(env, c.from.id, c.from) !== 'ok') return done('No access');
+    await done();
+    return setDevice(env, c.from.id, c.data.slice(4));
+  }
   const owner = await ownerId(env);
   if (c.from.id !== owner || !c.message) return done('Only the owner can do this.');
+  if (String(c.data).startsWith('cast:')) {
+    await done('Sending…');
+    await tg(env, 'editMessageReplyMarkup', { chat_id: c.message.chat.id, message_id: c.message.message_id }).catch(() => {});
+    return broadcast(env, owner, Number(c.data.slice(5)) || 0);
+  }
   const [kind, a, b, d] = String(c.data).split(':');
   const show = view => tg(env, 'editMessageText', { chat_id: c.message.chat.id, message_id: c.message.message_id, ...view }).catch(e => console.error(e.message));
   if (kind === 'page') await show(await userList(env, owner, Number(a)));
@@ -238,14 +285,17 @@ async function onUpdate(env, up) {
   const [cmd, arg] = String(m.text || '').split(' ');
   if (cmd === '/connect' && /^[\w-]{24,64}$/.test(arg || '')) return connectApp(env, user, arg);
   if (cmd === '/start') {
-    if (arg !== 'apk') await say(env, user, HELP);
-    if (!await sendApk(env, user) && arg === 'apk') await say(env, user, 'The app file is not ready yet. Please try again later.');
+    if (arg !== 'apk') {
+      await say(env, user, HELP);
+      return askDevice(env, user);
+    }
+    if (!await sendApk(env, user)) await say(env, user, 'The app file is not ready yet. Please try again later.');
     return;
   }
   if (m.document && APK_NAME.test(m.document.file_name || '') && await isOwner(env, user)) {
     await settings(env);
     await q(env, "INSERT OR REPLACE INTO settings (k,v) VALUES ('apk',?)", m.document.file_id).run();
-    return say(env, user, '✅ App file saved. Everyone who presses Start will now get this file.');
+    return tg(env, 'sendMessage', { chat_id: user, text: '✅ App file saved. New users get this file. Send it to your current users too?', reply_markup: { inline_keyboard: [[btn('📣 Send to all users', 'cast:0')]] } });
   }
   const f = extract(m);
   if (!f) return say(env, user, HELP);
@@ -453,10 +503,13 @@ export default {
       if (p === '/setup') {
         if (!env.BOT_TOKEN || !env.DB) return new Response('BOT_TOKEN or DB is not set', { status: 500 });
         await q(env, 'SELECT 1 FROM users LIMIT 1').first();
+        await settings(env);
+        await q(env, "INSERT OR REPLACE INTO settings (k,v) VALUES ('origin',?)", url.origin).run();
         await tg(env, 'setWebhook', { url: url.origin + '/tg', secret_token: secret, allowed_updates: ['message', 'channel_post', 'my_chat_member', 'callback_query'] });
         const me = await tg(env, 'getMe', {});
         return new Response(`✅ All good. @${me.username} is connected.`, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
       }
+      if (p === '/open') return new Response(OPEN_PAGE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
       if (p.startsWith('/api/')) return await api(env, req, url);
       if (p.startsWith('/p/')) return await player(env, req, url);
       if (p.startsWith('/f/')) return await serve(env, req, url);
